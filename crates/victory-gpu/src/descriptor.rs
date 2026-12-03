@@ -71,6 +71,18 @@ pub(crate) fn heap<'a>(this: This) -> &'a Heap {
 }
 
 impl Heap {
+    /// Representable title handles beyond the fitted host mirror.
+    #[cfg(windows)]
+    pub(crate) fn unmirrored_handles(&self, host_count: u32) -> Option<std::ops::RangeInclusive<u64>> {
+        if host_count >= self.desc.count {
+            return None;
+        }
+        let stride = u64::from(increment(self.desc.kind)?);
+        let first = self.start.checked_add(u64::from(host_count) * stride)?;
+        let last = self.start.saturating_add(u64::from(self.desc.count) * stride - 1);
+        Some(first..=last)
+    }
+
     /// Whether this is a sampler heap.
     pub(crate) fn samplers(&self) -> bool {
         self.desc.kind == SAMPLERS
@@ -1826,7 +1838,8 @@ mod tests {
             user_data: 4,
             slot: 1,
         };
-        let made = state.tables(&list, &[range], &[], &[(1, 8)], true);
+        let plan = crate::draw::TablePlan::new(&[range], &[]);
+        let made = state.tables(&list, &plan, &[(1, 8)], true);
         let [(1, offset)] = made[..] else {
             panic!("one fresh table for root parameter 1, not {:?}", &made[..]);
         };
