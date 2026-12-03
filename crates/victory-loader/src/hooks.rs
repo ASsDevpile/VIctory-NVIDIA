@@ -286,10 +286,4 @@ mod tests {
         assert_eq!(render_scale_patches(0, 0.6, true).len(), 2);
         assert_eq!(render_scale_patches(0, 0.5, false).len(), 2);
     }
-
-    #[test]
-    fn odd_scales_patch_only_the_own_upscaler() {
-        assert_eq!(render_scale_patches(0, 0.6, true).len(), 2);
-        assert_eq!(render_scale_patches(0, 0.5, false).len(), 2);
-    }
 }
