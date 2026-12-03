@@ -133,8 +133,31 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
     }
     let mut out = Vec::with_capacity(bits.div_ceil(8));
     let mut cursor = Cursor { data, pos: start };
-    for _ in 0..bits / 8 {
-        out.push(cursor.byte()?);
+    let mut remaining = bits / 8;
+    while remaining > 0 {
+        let offset = cursor.pos % PACKET_BITS;
+        let count = remaining.min((PACKET_BITS - offset) / 8);
+        if offset == 0 || count == 0 {
+            // One output byte includes a packet transition. Cursor follows the skip.
+            out.push(cursor.byte()?);
+            remaining -= 1;
+            continue;
+        }
+        let at = cursor.pos / 8;
+        let shift = cursor.pos % 8;
+        if shift == 0 {
+            out.extend_from_slice(data.get(at..at + count)?);
+        } else {
+            // A shifted output byte uses two adjacent input bytes within this packet.
+            let source = data.get(at..at + count + 1)?;
+            let old_len = out.len();
+            out.resize(old_len + count, 0);
+            for (dst, pair) in out[old_len..].iter_mut().zip(source.windows(2)) {
+                *dst = (pair[0] << shift) | (pair[1] >> (8 - shift));
+            }
+        }
+        cursor.pos += count * 8;
+        remaining -= count;
     }
     let tail = (bits % 8) as u32;
     if tail != 0 {
