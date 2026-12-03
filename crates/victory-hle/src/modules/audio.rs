@@ -736,7 +736,8 @@ impl Drop for MmcssRegistration {
 /// leave its normal inherited priority in place.
 #[cfg(windows)]
 fn register_xma_decoder_mmcss() -> Option<MmcssRegistration> {
-    use windows_sys::Win32::System::Threading::{AvSetMmThreadCharacteristicsA, GetLastError};
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::System::Threading::AvSetMmThreadCharacteristicsA;
 
     if std::env::var_os("VICTORY_AUDIO_MMCSS").is_some_and(|value| value == "0") {
         return None;
@@ -746,7 +747,9 @@ fn register_xma_decoder_mmcss() -> Option<MmcssRegistration> {
     // writable for the duration of the registration call.
     let handle = unsafe { AvSetMmThreadCharacteristicsA(b"Pro Audio\0".as_ptr(), &mut task_index) };
     if handle.is_null() {
-        tracing::warn!(error = unsafe { GetLastError() }, "could not register XMA decoder with MMCSS");
+        // SAFETY: the failed call sets the current thread's last-error value.
+        let error = unsafe { GetLastError() };
+        tracing::warn!(error, "could not register XMA decoder with MMCSS");
         return None;
     }
     tracing::debug!(task_index, "XMA decoder registered with MMCSS Pro Audio task");
