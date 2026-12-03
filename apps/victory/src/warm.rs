@@ -4,9 +4,10 @@
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -185,23 +186,14 @@ fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<O
         process.wait().context("warm worker stdout unavailable, failed to reap worker")?;
         anyhow::bail!("warm worker stdout unavailable");
     };
-    let process = Mutex::new(process);
-    let (heard, over) = (Mutex::new(Instant::now()), AtomicBool::new(false));
-    let hung = AtomicBool::new(false);
+    let heard = Mutex::new(Instant::now());
     let mut made = 0;
-    std::thread::scope(|s| {
-        s.spawn(|| {
-            while !over.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(500));
-                if lock(&heard).elapsed() > LONGEST {
-                    hung.store(true, Ordering::Relaxed);
-                    let _ = lock(&process).kill();
-                    return;
-                }
-            }
-        });
+    let (status, hung) = std::thread::scope(|s| {
+        let (reading, eof) = mpsc::channel();
+        let heard = &heard;
+        let watchdog = s.spawn(move || wait_with_watchdog(process, heard, eof, LONGEST));
         for line in BufReader::new(out).lines().map_while(Result::ok) {
-            *lock(&heard) = Instant::now();
+            *lock(heard) = Instant::now();
             let mut words = line.split(' ');
             if words.next() == Some("made")
                 && let (Some(n), Some(ms), Some(there)) = (words.next(), words.next(), words.next())
@@ -211,19 +203,61 @@ fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<O
                 each(n, ms, there == "1");
             }
         }
-        over.store(true, Ordering::Relaxed);
-    });
-    let status = lock(&process).wait();
-    let well = status.as_ref().is_ok_and(|s| s.success());
-    if well {
+        drop(reading);
+        watchdog.join().unwrap()
+    })?;
+    if status.success() {
         return Ok(None);
     }
-    let why = if hung.load(Ordering::Relaxed) {
+    let why = if hung {
         format!("hung for {} s", LONGEST.as_secs())
     } else {
-        status.map_or_else(|e| e.to_string(), |s| format!("{s}"))
+        status.to_string()
     };
     Ok(Some((made, why)))
+}
+
+fn wait_with_watchdog(
+    mut process: Child,
+    heard: &Mutex<Instant>,
+    eof: Receiver<()>,
+    limit: Duration,
+) -> Result<(ExitStatus, bool)> {
+    const PERIOD: Duration = Duration::from_millis(500);
+    let mut remaining = limit.saturating_sub(lock(heard).elapsed());
+    loop {
+        let closed = matches!(eof.recv_timeout(remaining.min(PERIOD)), Err(RecvTimeoutError::Disconnected));
+        remaining = limit.saturating_sub(lock(heard).elapsed());
+        if closed || remaining.is_zero() {
+            break;
+        }
+    }
+    // EOF can arrive before the worker exits. Wait on the process for the
+    // remainder of its inactivity budget so normal exits are collected promptly.
+    let exited = wait_for_exit(&process, remaining);
+    if !matches!(exited, Ok(true)) && let Err(error) = process.kill() {
+        if let Some(status) = process.try_wait().context("could not check warm worker status")? {
+            return Ok((status, false));
+        }
+        return Err(error).context("could not stop warm worker");
+    }
+    let status = process.wait().context("failed to reap warm worker")?;
+    Ok((status, !exited.context("could not wait for warm worker")?))
+}
+
+fn wait_for_exit(process: &Child, remaining: Duration) -> std::io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    // Round up so a fractional millisecond of budget is still honored.
+    let millis = remaining.as_nanos().div_ceil(1_000_000).min(u128::from(u32::MAX - 1)) as u32;
+    // SAFETY: the spawned child's handle stays open for the entire call.
+    match unsafe { WaitForSingleObject(process.as_raw_handle(), millis) } {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        _ => Err(std::io::Error::last_os_error()),
+    }
 }
 
 /// What such a process does.
@@ -252,15 +286,25 @@ mod tests {
     use super::*;
     use std::os::windows::process::CommandExt;
 
+    fn fake_command(script: &str) -> Command {
+        let path = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");
+        let mut command = Command::new(path);
+        command.args(["/d", "/c"]).raw_arg(script).stderr(Stdio::null());
+        command
+    }
+
     fn fake_child(script: &str, stdout: Stdio) -> Result<Child> {
-        let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");
-        Ok(Command::new(cmd)
-            .args(["/d", "/c"])
-            .raw_arg(script)
-            .stdin(Stdio::null())
-            .stdout(stdout)
-            .stderr(Stdio::null())
-            .spawn()?)
+        Ok(fake_command(script).stdin(Stdio::null()).stdout(stdout).spawn()?)
+    }
+
+    #[test]
+    fn a_worker_with_closed_output_is_reaped_at_the_inactivity_deadline() -> Result<()> {
+        let process = fake_command("set /p waiting=").stdin(Stdio::piped()).stdout(Stdio::null()).spawn()?;
+        let (reading, eof) = mpsc::channel();
+        drop(reading);
+        let (_, hung) = wait_with_watchdog(process, &Mutex::new(Instant::now()), eof, Duration::from_millis(100))?;
+        assert!(hung);
+        Ok(())
     }
 
     #[test]
