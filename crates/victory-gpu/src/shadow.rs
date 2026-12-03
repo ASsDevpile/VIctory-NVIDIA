@@ -1627,6 +1627,9 @@ pub(crate) fn take_snapshots() {
 /// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
 /// bytes each: long ones cut, short ones together.
 fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
+    if let &[(src, dst, len)] = copies.as_slice() {
+        return single_copy_jobs(src, dst, len);
+    }
     let mut jobs: Vec<Job> = Vec::new();
     let mut group: Vec<(usize, usize, usize)> = Vec::new();
     let mut bytes = 0;
@@ -1656,6 +1659,23 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
         }
     }
     flush(&mut group, &mut jobs);
+    jobs
+}
+
+// Keep the single-range path out of the grouped-copy loop.
+#[inline(never)]
+fn single_copy_jobs(src: usize, dst: usize, len: usize) -> Vec<Job> {
+    let mut jobs: Vec<Job> = Vec::with_capacity(len.div_ceil(WIDE_JOB));
+    for at in (0..len).step_by(WIDE_JOB) {
+        let src = src + at;
+        let dst = dst + at;
+        let len = (len - at).min(WIDE_JOB);
+        jobs.push(Box::new(move || {
+            // SAFETY: the caller's ranges: a host copy's mapping and
+            // its snapshot, which do not overlap.
+            unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+        }));
+    }
     jobs
 }
 
