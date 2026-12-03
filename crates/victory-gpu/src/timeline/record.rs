@@ -1,9 +1,8 @@
 //! What is recorded, and when. Every event goes into one buffer made ahead:
-//! a write takes a place in it (one atomic addition) and nothing else, so it
-//! can be done anywhere, the handler of write faults included.
+//! publishers reserve places under a short permit, including in the write-fault handler.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// What an event is.
@@ -64,7 +63,42 @@ const STACKS: usize = 1 << 16;
 /// Return addresses of a stack.
 pub(super) const DEPTH: usize = 14;
 
-static ON: AtomicBool = AtomicBool::new(false);
+/// The current capture's identifier, or zero while recording is off.
+static CAPTURE: AtomicU64 = AtomicU64::new(0);
+static NEXT_CAPTURE: AtomicU64 = AtomicU64::new(1);
+// Keep independent publishers from all contending on one cache line.
+#[repr(align(64))]
+struct WriterCount(AtomicUsize);
+static WRITERS: [WriterCount; 64] = [const { WriterCount(AtomicUsize::new(0)) }; 64];
+
+// Only a validated publisher may reserve or write a slot. Registration,
+// validation, gate close and drain share one sequentially consistent order.
+struct Publisher {
+    writers: &'static AtomicUsize,
+    thread: u32,
+}
+
+impl Publisher {
+    #[inline]
+    fn enter(capture: u64) -> Option<Self> {
+        if capture == 0 {
+            return None;
+        }
+        let thread = thread();
+        let hash = thread ^ (thread >> 6) ^ (thread >> 12);
+        let writers = &WRITERS[hash as usize % WRITERS.len()].0;
+        writers.fetch_add(1, Ordering::SeqCst);
+        let permit = Self { writers, thread };
+        if CAPTURE.load(Ordering::SeqCst) == capture { Some(permit) } else { None }
+    }
+}
+
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        self.writers.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 static SLOTS: AtomicPtr<Slot> = AtomicPtr::new(std::ptr::null_mut());
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 static STACK: AtomicPtr<[usize; DEPTH]> = AtomicPtr::new(std::ptr::null_mut());
@@ -96,7 +130,12 @@ pub(super) fn micros(ticks: u64) -> u64 {
 /// Whether events are recorded now.
 #[inline(always)]
 pub(crate) fn on() -> bool {
-    ON.load(Ordering::Relaxed)
+    capture_id() != 0
+}
+
+#[inline(always)]
+pub(crate) fn capture_id() -> u64 {
+    CAPTURE.load(Ordering::Acquire)
 }
 
 pub(super) fn thread() -> u32 {
@@ -111,12 +150,15 @@ pub(super) fn thread() -> u32 {
 }
 
 /// Records an event of this thread.
-pub(super) fn put(kind: Kind, name: &'static str, t: (u64, u64), a: u64, b: u64, stack: u32) {
-    put_of(thread(), kind, name, t, a, b, stack);
+fn put(capture: u64, kind: Kind, name: &'static str, t: (u64, u64), a: u64, b: u64, frames: Option<[usize; DEPTH]>) {
+    if let Some(permit) = Publisher::enter(capture) {
+        let stack = frames.map_or(0, |frames| keep(&permit, frames));
+        put_of(&permit, permit.thread, kind, name, t, a, b, stack);
+    }
 }
 
 /// Records an event of `thread`.
-fn put_of(thread: u32, kind: Kind, name: &'static str, (t0, t1): (u64, u64), a: u64, b: u64, stack: u32) {
+fn put_of(_permit: &Publisher, thread: u32, kind: Kind, name: &'static str, (t0, t1): (u64, u64), a: u64, b: u64, stack: u32) {
     let slots = SLOTS.load(Ordering::Acquire);
     if slots.is_null() {
         return;
@@ -136,19 +178,14 @@ fn put_of(thread: u32, kind: Kind, name: &'static str, (t0, t1): (u64, u64), a: 
     }
 }
 
-/// The caller's stack: its place, plus one.
-fn stack() -> u32 {
-    let stacks = STACK.load(Ordering::Acquire);
-    if stacks.is_null() {
-        return 0;
-    }
-    let at = NEXT_STACK.fetch_add(1, Ordering::Relaxed);
-    if at >= STACKS {
-        return 0;
+/// Collect frames locally before admission; the stack walker holds no permit.
+fn stack(capture: u64) -> Option<[usize; DEPTH]> {
+    // A hint only: keep() reserves and checks capacity under the permit.
+    if capture_id() != capture || NEXT_STACK.load(Ordering::Relaxed) >= STACKS {
+        return None;
     }
     let mut frames = [0usize; DEPTH];
-    // SAFETY: room for `DEPTH` return addresses; the place was given to this
-    // call alone.
+    // SAFETY: room for `DEPTH` return addresses.
     unsafe {
         windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(
             1,
@@ -156,9 +193,8 @@ fn stack() -> u32 {
             frames.as_mut_ptr().cast(),
             std::ptr::null_mut(),
         );
-        stacks.add(at).write(frames);
     }
-    at as u32 + 1
+    Some(frames)
 }
 
 /// Shorter spans of ours are not kept (microseconds).
@@ -168,6 +204,7 @@ const DEEP: u64 = 50;
 
 /// A span of ours: from where it is made until it is dropped.
 pub struct Span {
+    capture: u64,
     name: &'static str,
     /// When it began (0: nothing is recorded).
     began: u64,
@@ -176,9 +213,11 @@ pub struct Span {
 /// A span named `name`.
 #[inline(always)]
 pub fn span(name: &'static str) -> Span {
+    let capture = capture_id();
     Span {
+        capture,
         name,
-        began: if on() { ticks() } else { 0 },
+        began: if capture != 0 { ticks() } else { 0 },
     }
 }
 
@@ -187,7 +226,8 @@ impl Span {
     #[inline(always)]
     pub fn next(&mut self, name: &'static str) {
         self.close();
-        (self.name, self.began) = (name, if on() { ticks() } else { 0 });
+        let capture = capture_id();
+        (self.capture, self.name, self.began) = (capture, name, if capture != 0 { ticks() } else { 0 });
     }
 
     /// The span ends here.
@@ -199,7 +239,7 @@ impl Span {
         if began != 0 {
             let now = ticks();
             if micros(now - began) >= SHORTEST {
-                put(Kind::Span, self.name, (began, now), 0, 0, 0);
+                put(self.capture, Kind::Span, self.name, (began, now), 0, 0, None);
             }
         }
     }
@@ -218,30 +258,30 @@ impl Drop for Span {
 const RUN_GAP: u64 = 10;
 
 /// A list call of the title's that took `took` has returned.
-pub(crate) fn called(took: std::time::Duration) {
-    if !on() {
+pub(crate) fn called(capture: u64, took: std::time::Duration) {
+    if capture == 0 || capture != capture_id() {
         return;
     }
     let inside = (took.as_nanos() as u64).saturating_mul(frequency()) / 1_000_000_000;
     let t1 = ticks();
     let t0 = t1 - inside;
     thread_local! {
-        /// The run under way: from, to, calls, ticks inside them.
-        static RUN: Cell<(u64, u64, u64, u64)> = const { Cell::new((0, 0, 0, 0)) };
+        /// The run under way: capture, from, to, calls, ticks inside them.
+        static RUN: Cell<(u64, u64, u64, u64, u64)> = const { Cell::new((0, 0, 0, 0, 0)) };
     }
     RUN.with(|run| {
-        let (from, to, calls, sum) = run.get();
-        if calls > 0 && micros(t0.saturating_sub(to)) < RUN_GAP {
-            run.set((from, t1, calls + 1, sum + inside));
-            return;
+        let (previous, from, to, calls, sum) = run.get();
+        if previous == capture {
+            if micros(t0.saturating_sub(to)) < RUN_GAP {
+                run.set((capture, from, t1, calls + 1, sum + inside));
+                return;
+            }
+            put(capture, Kind::Calls, "list calls", (from, to), calls, sum, None);
         }
-        if calls > 0 {
-            put(Kind::Calls, "list calls", (from, to), calls, sum, 0);
-        }
-        run.set((t0, t1, 1, inside));
+        run.set((capture, t0, t1, 1, inside));
     });
     if micros(inside) >= DEEP {
-        put(Kind::Span, "a long list call", (t0, t1), 0, 0, stack());
+        put(capture, Kind::Span, "a long list call", (t0, t1), 0, 0, stack(capture));
     }
 }
 
@@ -267,67 +307,73 @@ impl Drop for CardWait {
 }
 
 /// This thread waited on `object` with `name` since `t0`.
-pub(super) fn waited(name: &'static str, object: u64, t0: u64) {
-    let t1 = ticks();
+pub(super) fn waited(capture: u64, name: &'static str, object: u64, t0: u64, t1: u64) {
     let us = micros(t1 - t0);
     if us >= 2 {
-        let stack = if us >= DEEP { stack() } else { 0 };
-        put(Kind::Wait, name, (t0, t1), object, CARD.with(Cell::get), stack);
+        let stack = if us >= DEEP { stack(capture) } else { None };
+        put(capture, Kind::Wait, name, (t0, t1), object, CARD.with(Cell::get), stack);
     }
 }
 
 /// `object` is about to be signalled.
-pub(super) fn woken(name: &'static str, object: u64) {
+pub(super) fn woken(capture: u64, name: &'static str, object: u64) {
     let t = ticks();
-    put(Kind::Wake, name, (t, t), object, 0, 0);
+    put(capture, Kind::Wake, name, (t, t), object, 0, None);
+}
+
+/// Whether a thread may be waiting for `object`.
+pub(super) fn stood_at(object: u64) -> bool {
+    place(object).load(Ordering::SeqCst) != 0
 }
 
 /// A call of the kernel's on `bytes` began at `t0`.
-pub(super) fn kernel(name: &'static str, bytes: u64, t0: u64) {
+pub(super) fn kernel(capture: u64, name: &'static str, bytes: u64, t0: u64) {
     let t1 = ticks();
     if micros(t1 - t0) >= 20 {
-        put(Kind::Kernel, name, (t0, t1), bytes, 0, 0);
+        put(capture, Kind::Kernel, name, (t0, t1), bytes, 0, None);
     }
 }
 
 /// Lists went to the card between `t0` ([`ticks`]) and now, the value
 /// `fence` signalled behind them, with the timestamps at `stamp`.
-pub(crate) fn sent(t0: u64, fence: u64, stamp: Option<usize>) {
-    if on() {
-        put(Kind::Sent, "ExecuteCommandLists", (t0, ticks()), fence, stamp.map_or(0, |s| s as u64 + 1), 0);
+pub(crate) fn sent(capture: u64, t0: u64, fence: u64, stamp: Option<usize>) {
+    if capture != 0 {
+        put(capture, Kind::Sent, "ExecuteCommandLists", (t0, ticks()), fence, stamp.map_or(0, |s| s as u64 + 1), None);
     }
 }
 
 /// `value` is being stored at `at`, where the title looks for it.
 #[inline(always)]
-pub(crate) fn told(name: &'static str, at: usize, value: u64) {
-    if on() {
+pub(crate) fn told(capture: u64, name: &'static str, at: usize, value: u64) {
+    if capture != 0 {
         let t = ticks();
-        put(Kind::Told, name, (t, t), at as u64, value, 0);
+        put(capture, Kind::Told, name, (t, t), at as u64, value, None);
     }
 }
 
 /// The title asked the fence at `at` for its value, which is `value`.
 #[inline(always)]
-pub(crate) fn polled(at: usize, value: u64) {
-    if !on() {
+pub(crate) fn polled(capture: u64, at: usize, value: u64) {
+    if capture == 0 || capture != capture_id() {
         return;
     }
     thread_local! {
-        /// The same answer, again and again: fence, value, from, to.
-        static SAME: Cell<(usize, u64, u64, u64)> = const { Cell::new((0, 0, 0, 0)) };
+        /// The same answer, again and again: capture, fence, value, from, to.
+        static SAME: Cell<(u64, usize, u64, u64, u64)> = const { Cell::new((0, 0, 0, 0, 0)) };
     }
     let t = ticks();
     SAME.with(|same| {
-        let (fence, was, from, to) = same.get();
-        if (fence, was) == (at, value) && micros(t.saturating_sub(to)) < 1000 {
-            same.set((at, value, from, t));
-            return;
+        let (previous, fence, was, from, to) = same.get();
+        if previous == capture {
+            if (fence, was) == (at, value) && micros(t.saturating_sub(to)) < 1000 {
+                same.set((capture, at, value, from, t));
+                return;
+            }
+            if fence != 0 && micros(to.saturating_sub(from)) >= 100 {
+                put(capture, Kind::Poll, "asks a fence", (from, to), fence as u64, was, None);
+            }
         }
-        if fence != 0 && micros(to.saturating_sub(from)) >= 100 {
-            put(Kind::Poll, "asks a fence", (from, to), fence as u64, was, 0);
-        }
-        same.set((at, value, t, t));
+        same.set((capture, at, value, t, t));
     });
 }
 
@@ -336,15 +382,13 @@ static TITLES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 
 /// This thread is one of the title's that submit: what it does is sampled.
 #[inline(always)]
-pub(crate) fn title_thread() {
-    if !on() {
-        return;
-    }
-    let id = thread();
+pub(crate) fn title_thread(span: &Span) {
+    let Some(permit) = Publisher::enter(span.capture) else { return };
+    let id = permit.thread;
     for place in &TITLES {
         match place.load(Ordering::Relaxed) {
             there if there == id => return,
-            0 if place.compare_exchange(0, id, Ordering::Relaxed, Ordering::Relaxed).is_ok() => return,
+            0 if place.compare_exchange(0, id, Ordering::Release, Ordering::Relaxed).is_ok() => return,
             _ => {}
         }
     }
@@ -353,7 +397,7 @@ pub(crate) fn title_thread() {
 /// Looks every quarter of a millisecond where the title's submitting threads
 /// are, while the recording goes on: what they do outside our calls (a loop
 /// on a value in memory has no event of its own).
-fn sample() {
+fn sample(capture: u64) {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext};
     use windows_sys::Win32::System::Threading::{
@@ -363,9 +407,12 @@ fn sample() {
     #[repr(C, align(16))]
     struct Aligned(CONTEXT);
     let mut open: Vec<(u32, *mut std::ffi::c_void)> = Vec::new();
-    while on() {
+    'sampling: while capture_id() == capture {
         for place in &TITLES {
-            let id = place.load(Ordering::Relaxed);
+            let id = place.load(Ordering::Acquire);
+            if capture_id() != capture {
+                break 'sampling;
+            }
             if id == 0 {
                 continue;
             }
@@ -411,7 +458,8 @@ fn sample() {
             for (frame, word) in frames.iter_mut().zip(near) {
                 *frame = word;
             }
-            put_of(id, Kind::Sample, "a sample", (t, t), at as u64, 0, keep(frames));
+            let Some(permit) = Publisher::enter(capture) else { break 'sampling };
+            put_of(&permit, id, Kind::Sample, "a sample", (t, t), at as u64, 0, keep(&permit, frames));
         }
         let until = ticks() + frequency() / 4000;
         while ticks() < until {
@@ -425,10 +473,13 @@ fn sample() {
 }
 
 /// `frames` among the stacks: its place, plus one.
-fn keep(frames: [usize; DEPTH]) -> u32 {
+fn keep(_permit: &Publisher, frames: [usize; DEPTH]) -> u32 {
     let stacks = STACK.load(Ordering::Acquire);
+    if stacks.is_null() {
+        return 0;
+    }
     let at = NEXT_STACK.fetch_add(1, Ordering::Relaxed);
-    if stacks.is_null() || at >= STACKS {
+    if at >= STACKS {
         return 0;
     }
     // SAFETY: the place was given to this call alone.
@@ -532,8 +583,8 @@ pub(crate) fn presented() {
         stage.began = true;
         stage.before = Some(super::report::Threads::now());
         tracing::info!(file = %asked.file.display(), frames = asked.frames, "the timeline begins (VICTORY_TIMELINE)");
-        begin();
-        if std::thread::Builder::new().name("victory-sample".into()).spawn(sample).is_err() {
+        let capture = begin();
+        if std::thread::Builder::new().name("victory-sample".into()).spawn(move || sample(capture)).is_err() {
             tracing::warn!("the timeline is without samples of the title's threads");
         }
         frame();
@@ -573,8 +624,9 @@ pub(crate) fn presented() {
 
 /// A frame ends now.
 pub(super) fn frame() {
+    let capture = capture_id();
     let t = ticks();
-    put(Kind::Frame, "present", (t, t), 0, 0, 0);
+    put(capture, Kind::Frame, "present", (t, t), 0, 0, None);
 }
 
 /// Makes the buffers (kept for good: a thread may be about to write).
@@ -592,8 +644,13 @@ pub(super) fn make_room() {
 }
 
 /// Recording starts.
-pub(super) fn begin() {
-    ON.store(true, Ordering::SeqCst);
+pub(super) fn begin() -> u64 {
+    frequency();
+    // Never recycle an identifier while an old guard might still exist.
+    let capture = NEXT_CAPTURE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .expect("timeline capture identifiers exhausted");
+    CAPTURE.store(capture, Ordering::SeqCst);
+    capture
 }
 
 /// What was recorded, in no order.
@@ -606,9 +663,17 @@ pub(super) struct Data {
 
 /// Recording ends.
 pub(super) fn end() -> Data {
-    ON.store(false, Ordering::SeqCst);
-    // Those about to write do.
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    CAPTURE.store(0, Ordering::SeqCst);
+    // A writer validating after close can only see zero or a fresh ID.
+    // Those that validated before close must finish before snapshot/reuse.
+    for writers in &WRITERS {
+        while writers.0.load(Ordering::SeqCst) != 0 {
+            std::thread::yield_now();
+        }
+    }
+    for bucket in &STOOD_AT {
+        bucket.store(0, Ordering::Relaxed);
+    }
     let taken = NEXT.load(Ordering::SeqCst);
     TITLES.iter().for_each(|t| t.store(0, Ordering::SeqCst));
     let slots = SLOTS.load(Ordering::Acquire);
@@ -625,9 +690,12 @@ pub(super) fn end() -> Data {
     }
     NEXT.store(0, Ordering::SeqCst);
     let count = NEXT_STACK.swap(0, Ordering::SeqCst).min(STACKS);
-    // SAFETY: that many were given out; each was written before the event
-    // that names it.
-    let stacks = unsafe { std::slice::from_raw_parts(STACK.load(Ordering::Acquire), count) }.to_vec();
+    let stacks = if count == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: every reservation in the prefix completed before the drain.
+        unsafe { std::slice::from_raw_parts(STACK.load(Ordering::Acquire), count) }.to_vec()
+    };
     Data {
         events,
         stacks,
@@ -645,23 +713,23 @@ fn place(object: u64) -> &'static AtomicU32 {
 
 /// This thread is about to wait for `object`, until what comes back is
 /// dropped.
-pub(super) fn standing(object: u64) -> Standing {
+pub(super) fn standing(capture: u64, object: u64) -> Option<Standing> {
+    let _permit = Publisher::enter(capture)?;
     place(object).fetch_add(1, Ordering::SeqCst);
-    Standing(object)
+    Some(Standing { capture, object })
 }
 
-/// See [`standing`].
-pub(super) struct Standing(u64);
+pub(super) struct Standing {
+    capture: u64,
+    object: u64,
+}
 
 impl Drop for Standing {
     fn drop(&mut self) {
-        place(self.0).fetch_sub(1, Ordering::SeqCst);
+        if let Some(_permit) = Publisher::enter(self.capture) {
+            place(self.object).fetch_sub(1, Ordering::SeqCst);
+        }
     }
-}
-
-/// Whether a thread may wait for `object`.
-pub(super) fn stood_at(object: u64) -> bool {
-    place(object).load(Ordering::SeqCst) != 0
 }
 
 #[cfg(test)]
