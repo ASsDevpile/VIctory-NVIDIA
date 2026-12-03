@@ -48,6 +48,13 @@ in that order of size:
 
 (Each figure is from the run in which it was measured; they overlap and do not add up.)
 
+The frame meter reports `submitting/settling wall time`.
+Older logs label this field `on the GPU`. It uses CPU clocks and covers submission, fence
+waits and waiting for relay landings. The synchronous path includes retirement, and a
+relay landing can include CPU read-back work. For GPU command durations use a diagnostics
+build with `VICTORY_GPU_TIMING=1` on the synchronous submission path. This measures lists
+separately and can change frame pacing.
+
 ## Faults found, and what they were
 
 - **Boats sank, the sea plane went under.** The ocean's height and displacement maps are
