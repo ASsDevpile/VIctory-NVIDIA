@@ -5940,6 +5940,8 @@ impl Host {
         stage.next("submit: sending");
         // When it runs on the card, for the timeline.
         #[cfg(feature = "diagnostics")]
+        let capture = crate::timeline::capture_id();
+        #[cfg(feature = "diagnostics")]
         let stamp = stamps::take();
         #[cfg(feature = "diagnostics")]
         if let Some((ahead, behind)) = stamp.and_then(stamps::lists) {
@@ -5951,7 +5953,7 @@ impl Host {
             firsts.iter_mut().for_each(|first| *first += 1);
         }
         #[cfg(feature = "diagnostics")]
-        let sending = crate::timeline::ticks();
+        let sending = if capture != 0 { crate::timeline::ticks() } else { 0 };
         if late {
             *submitted += 1;
             #[cfg(feature = "diagnostics")]
@@ -5975,7 +5977,7 @@ impl Host {
             };
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
-            crate::timeline::sent(sending, *submitted, stamp);
+            crate::timeline::sent(capture, sending, *submitted, stamp);
             self.card_sent();
             stage.next("submit: noting what is in the air");
             if let Err(e) = signalled {
@@ -6038,7 +6040,7 @@ impl Host {
                     .Signal(&self.fence, *submitted)
                     .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
                 #[cfg(feature = "diagnostics")]
-                crate::timeline::sent(sending, *submitted, stamp);
+                crate::timeline::sent(capture, sending, *submitted, stamp);
                 match waited {
                     Ok(()) => {
                         working(false);

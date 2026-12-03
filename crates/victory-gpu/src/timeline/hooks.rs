@@ -7,7 +7,9 @@ use std::ffi::{CStr, c_void};
 use std::sync::Once;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::record::{kernel, on, standing, stood_at, ticks, waited, woken};
+use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+
+use super::record::{capture_id, kernel, standing, stood_at, ticks, waited, woken};
 
 type Handle = *mut c_void;
 
@@ -34,11 +36,12 @@ macro_rules! wrapped {
                     // (or the module the title imports it from).
                     let real: unsafe extern "system" fn($($type),*) $(-> $result)? =
                         unsafe { std::mem::transmute(TABLE[$index].1.load(Ordering::Relaxed)) };
-                    if !on() {
+                    let capture = capture_id();
+                    if capture == 0 {
                         // SAFETY: the caller's own call.
                         return unsafe { real($($arg),*) };
                     }
-                    ($body)(real)
+                    ($body)(capture, real)
                 }
             )*
         }
@@ -49,31 +52,37 @@ macro_rules! wrapped {
 /// ask [`GetLastError`] about stays.
 ///
 /// [`GetLastError`]: windows_sys::Win32::Foundation::GetLastError
-fn wait<T>(name: &'static str, object: u64, call: impl FnOnce() -> T) -> T {
-    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+fn wait<T>(capture: u64, name: &'static str, object: u64, call: impl FnOnce() -> T) -> T {
+    // SAFETY: save this thread's last error across recorder work.
+    let incoming = unsafe { GetLastError() };
     let t0 = ticks();
-    let result = {
-        let _standing = standing(object);
-        call()
-    };
+    let registration = standing(capture, object);
+    // SAFETY: restore the incoming value for the real API.
+    unsafe { SetLastError(incoming) };
+    let result = call();
     // SAFETY: plain queries of this thread's own.
     unsafe {
         let error = GetLastError();
-        waited(name, object, t0);
+        let t1 = ticks();
+        drop(registration);
+        waited(capture, name, object, t0, t1);
         SetLastError(error);
     }
     result
 }
 
 /// Runs `call`, a call of the kernel's on `bytes`.
-fn measured<T>(name: &'static str, bytes: usize, call: impl FnOnce() -> T) -> T {
-    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+fn measured<T>(capture: u64, name: &'static str, bytes: usize, call: impl FnOnce() -> T) -> T {
+    // SAFETY: save this thread's last error across recorder work.
+    let incoming = unsafe { GetLastError() };
     let t0 = ticks();
+    // SAFETY: restore the incoming value for the real API.
+    unsafe { SetLastError(incoming) };
     let result = call();
     // SAFETY: plain queries of this thread's own.
     unsafe {
         let error = GetLastError();
-        kernel(name, bytes as u64, t0);
+        kernel(capture, name, bytes as u64, t0);
         SetLastError(error);
     }
     result
@@ -85,131 +94,148 @@ fn real(name: &str) -> usize {
 }
 
 /// `take(lock)`, a try that does not wait, then `wait`.
-fn lock_of(name: &'static str, lock: Handle, take: &str, call: impl FnOnce()) {
+fn lock_of(capture: u64, name: &'static str, lock: Handle, take: &str, call: impl FnOnce()) {
+    let critical = take == "TryEnterCriticalSection";
     let take = real(take);
     if take != 0 {
-        // SAFETY: `TryEnterCriticalSection` or a `TryAcquireSRWLock` call:
-        // one pointer, a truth value (one byte of it for the latter).
-        let taken = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(Handle) -> u8>(take)(lock) };
-        if taken != 0 {
+        // SAFETY: the table holds the named API. The critical-section try
+        // returns BOOL; the two SRW tries return BOOLEAN.
+        let taken = unsafe {
+            let incoming = GetLastError();
+            let taken = if critical {
+                std::mem::transmute::<usize, unsafe extern "system" fn(Handle) -> i32>(take)(lock) != 0
+            } else {
+                std::mem::transmute::<usize, unsafe extern "system" fn(Handle) -> u8>(take)(lock) != 0
+            };
+            SetLastError(incoming);
+            taken
+        };
+        if taken {
             return;
         }
     }
-    wait(name, lock as u64, call);
+    wait(capture, name, lock as u64, call);
 }
 
-fn released(name: &'static str, object: Handle) {
-    if stood_at(object as u64) {
-        woken(name, object as u64);
+fn wake(capture: u64, filtered: bool, name: &'static str, object: Handle) {
+    let object = object as u64;
+    if filtered && !stood_at(object) {
+        return;
+    }
+    // SAFETY: leave the real wake its caller's incoming last error.
+    unsafe {
+        let incoming = GetLastError();
+        woken(capture, name, object);
+        SetLastError(incoming);
     }
 }
 
 wrapped! {
-    0 WaitForSingleObject(object: Handle, ms: u32) -> u32 => |real: unsafe extern "system" fn(Handle, u32) -> u32| {
+    0 WaitForSingleObject(object: Handle, ms: u32) -> u32 => |capture, real: unsafe extern "system" fn(Handle, u32) -> u32| {
         // SAFETY: the caller's own call (so below).
-        wait("WaitForSingleObject", object as u64, || unsafe { real(object, ms) })
+        wait(capture, "WaitForSingleObject", object as u64, || unsafe { real(object, ms) })
     };
-    1 WaitForSingleObjectEx(object: Handle, ms: u32, alertable: i32) -> u32 => |real: unsafe extern "system" fn(Handle, u32, i32) -> u32| {
-        wait("WaitForSingleObjectEx", object as u64, || unsafe { real(object, ms, alertable) })
+    1 WaitForSingleObjectEx(object: Handle, ms: u32, alertable: i32) -> u32 => |capture, real: unsafe extern "system" fn(Handle, u32, i32) -> u32| {
+        wait(capture, "WaitForSingleObjectEx", object as u64, || unsafe { real(object, ms, alertable) })
     };
-    2 Sleep(ms: u32) => |real: unsafe extern "system" fn(u32)| {
-        wait("Sleep", 0, || unsafe { real(ms) })
+    2 Sleep(ms: u32) => |capture, real: unsafe extern "system" fn(u32)| {
+        wait(capture, "Sleep", 0, || unsafe { real(ms) })
     };
-    3 SleepEx(ms: u32, alertable: i32) -> u32 => |real: unsafe extern "system" fn(u32, i32) -> u32| {
-        wait("SleepEx", 0, || unsafe { real(ms, alertable) })
+    3 SleepEx(ms: u32, alertable: i32) -> u32 => |capture, real: unsafe extern "system" fn(u32, i32) -> u32| {
+        wait(capture, "SleepEx", 0, || unsafe { real(ms, alertable) })
     };
-    4 SetEvent(object: Handle) -> i32 => |real: unsafe extern "system" fn(Handle) -> i32| {
-        woken("SetEvent", object as u64);
+    4 SetEvent(object: Handle) -> i32 => |capture, real: unsafe extern "system" fn(Handle) -> i32| {
+        wake(capture, false, "SetEvent", object);
         unsafe { real(object) }
     };
-    5 ReleaseSemaphore(object: Handle, count: i32, before: *mut i32) -> i32 => |real: unsafe extern "system" fn(Handle, i32, *mut i32) -> i32| {
-        woken("ReleaseSemaphore", object as u64);
+    5 ReleaseSemaphore(object: Handle, count: i32, before: *mut i32) -> i32 => |capture, real: unsafe extern "system" fn(Handle, i32, *mut i32) -> i32| {
+        wake(capture, false, "ReleaseSemaphore", object);
         unsafe { real(object, count, before) }
     };
-    6 ReleaseMutex(object: Handle) -> i32 => |real: unsafe extern "system" fn(Handle) -> i32| {
-        woken("ReleaseMutex", object as u64);
+    6 ReleaseMutex(object: Handle) -> i32 => |capture, real: unsafe extern "system" fn(Handle) -> i32| {
+        wake(capture, false, "ReleaseMutex", object);
         unsafe { real(object) }
     };
-    7 EnterCriticalSection(lock: Handle) => |real: unsafe extern "system" fn(Handle)| {
-        lock_of("EnterCriticalSection", lock, "TryEnterCriticalSection", || unsafe { real(lock) })
+    7 EnterCriticalSection(lock: Handle) => |capture, real: unsafe extern "system" fn(Handle)| {
+        lock_of(capture, "EnterCriticalSection", lock, "TryEnterCriticalSection", || unsafe { real(lock) })
     };
-    8 LeaveCriticalSection(lock: Handle) => |real: unsafe extern "system" fn(Handle)| {
-        released("LeaveCriticalSection", lock);
+    8 LeaveCriticalSection(lock: Handle) => |capture, real: unsafe extern "system" fn(Handle)| {
+        wake(capture, true, "LeaveCriticalSection", lock);
         unsafe { real(lock) }
     };
-    9 AcquireSRWLockExclusive(lock: Handle) => |real: unsafe extern "system" fn(Handle)| {
-        lock_of("AcquireSRWLockExclusive", lock, "TryAcquireSRWLockExclusive", || unsafe { real(lock) })
+    9 AcquireSRWLockExclusive(lock: Handle) => |capture, real: unsafe extern "system" fn(Handle)| {
+        lock_of(capture, "AcquireSRWLockExclusive", lock, "TryAcquireSRWLockExclusive", || unsafe { real(lock) })
     };
-    10 ReleaseSRWLockExclusive(lock: Handle) => |real: unsafe extern "system" fn(Handle)| {
-        released("ReleaseSRWLockExclusive", lock);
+    10 ReleaseSRWLockExclusive(lock: Handle) => |capture, real: unsafe extern "system" fn(Handle)| {
+        wake(capture, true, "ReleaseSRWLockExclusive", lock);
         unsafe { real(lock) }
     };
-    11 AcquireSRWLockShared(lock: Handle) => |real: unsafe extern "system" fn(Handle)| {
-        lock_of("AcquireSRWLockShared", lock, "TryAcquireSRWLockShared", || unsafe { real(lock) })
+    11 AcquireSRWLockShared(lock: Handle) => |capture, real: unsafe extern "system" fn(Handle)| {
+        lock_of(capture, "AcquireSRWLockShared", lock, "TryAcquireSRWLockShared", || unsafe { real(lock) })
     };
-    12 ReleaseSRWLockShared(lock: Handle) => |real: unsafe extern "system" fn(Handle)| {
-        released("ReleaseSRWLockShared", lock);
+    12 ReleaseSRWLockShared(lock: Handle) => |capture, real: unsafe extern "system" fn(Handle)| {
+        wake(capture, true, "ReleaseSRWLockShared", lock);
         unsafe { real(lock) }
     };
-    13 WaitOnAddress(at: Handle, compare: Handle, size: usize, ms: u32) -> i32 => |real: unsafe extern "system" fn(Handle, Handle, usize, u32) -> i32| {
-        wait("WaitOnAddress", at as u64, || unsafe { real(at, compare, size, ms) })
+    13 WaitOnAddress(at: Handle, compare: Handle, size: usize, ms: u32) -> i32 => |capture, real: unsafe extern "system" fn(Handle, Handle, usize, u32) -> i32| {
+        wait(capture, "WaitOnAddress", at as u64, || unsafe { real(at, compare, size, ms) })
     };
-    14 WakeByAddressSingle(at: Handle) => |real: unsafe extern "system" fn(Handle)| {
-        released("WakeByAddressSingle", at);
+    14 WakeByAddressSingle(at: Handle) => |capture, real: unsafe extern "system" fn(Handle)| {
+        wake(capture, true, "WakeByAddressSingle", at);
         unsafe { real(at) }
     };
-    15 WakeByAddressAll(at: Handle) => |real: unsafe extern "system" fn(Handle)| {
-        released("WakeByAddressAll", at);
+    15 WakeByAddressAll(at: Handle) => |capture, real: unsafe extern "system" fn(Handle)| {
+        wake(capture, true, "WakeByAddressAll", at);
         unsafe { real(at) }
     };
-    16 SleepConditionVariableSRW(at: Handle, lock: Handle, ms: u32, flags: u32) -> i32 => |real: unsafe extern "system" fn(Handle, Handle, u32, u32) -> i32| {
-        wait("SleepConditionVariableSRW", at as u64, || unsafe { real(at, lock, ms, flags) })
+    16 SleepConditionVariableSRW(at: Handle, lock: Handle, ms: u32, flags: u32) -> i32 => |capture, real: unsafe extern "system" fn(Handle, Handle, u32, u32) -> i32| {
+        wait(capture, "SleepConditionVariableSRW", at as u64, || unsafe { real(at, lock, ms, flags) })
     };
-    17 SleepConditionVariableCS(at: Handle, lock: Handle, ms: u32) -> i32 => |real: unsafe extern "system" fn(Handle, Handle, u32) -> i32| {
-        wait("SleepConditionVariableCS", at as u64, || unsafe { real(at, lock, ms) })
+    17 SleepConditionVariableCS(at: Handle, lock: Handle, ms: u32) -> i32 => |capture, real: unsafe extern "system" fn(Handle, Handle, u32) -> i32| {
+        wait(capture, "SleepConditionVariableCS", at as u64, || unsafe { real(at, lock, ms) })
     };
-    18 WakeConditionVariable(at: Handle) => |real: unsafe extern "system" fn(Handle)| {
-        released("WakeConditionVariable", at);
+    18 WakeConditionVariable(at: Handle) => |capture, real: unsafe extern "system" fn(Handle)| {
+        wake(capture, true, "WakeConditionVariable", at);
         unsafe { real(at) }
     };
-    19 WakeAllConditionVariable(at: Handle) => |real: unsafe extern "system" fn(Handle)| {
-        released("WakeAllConditionVariable", at);
+    19 WakeAllConditionVariable(at: Handle) => |capture, real: unsafe extern "system" fn(Handle)| {
+        wake(capture, true, "WakeAllConditionVariable", at);
         unsafe { real(at) }
     };
-    20 WaitForMultipleObjects(count: u32, objects: *const Handle, all: i32, ms: u32) -> u32 => |real: unsafe extern "system" fn(u32, *const Handle, i32, u32) -> u32| {
+    20 WaitForMultipleObjects(count: u32, objects: *const Handle, all: i32, ms: u32) -> u32 => |capture, real: unsafe extern "system" fn(u32, *const Handle, i32, u32) -> u32| {
         // (Named by the first of them.)
         // SAFETY: the caller passes `count` handles.
         let first = if count > 0 && !objects.is_null() { (unsafe { *objects }) as u64 } else { 0 };
-        wait("WaitForMultipleObjects", first, || unsafe { real(count, objects, all, ms) })
+        wait(capture, "WaitForMultipleObjects", first, || unsafe { real(count, objects, all, ms) })
     };
-    21 GetWriteWatch(flags: u32, at: Handle, size: usize, found: Handle, count: Handle, granularity: Handle) -> u32 => |real: unsafe extern "system" fn(u32, Handle, usize, Handle, Handle, Handle) -> u32| {
-        measured("GetWriteWatch", size, || unsafe { real(flags, at, size, found, count, granularity) })
+    21 GetWriteWatch(flags: u32, at: Handle, size: usize, found: Handle, count: Handle, granularity: Handle) -> u32 => |capture, real: unsafe extern "system" fn(u32, Handle, usize, Handle, Handle, Handle) -> u32| {
+        measured(capture, "GetWriteWatch", size, || unsafe { real(flags, at, size, found, count, granularity) })
     };
-    22 VirtualProtect(at: Handle, size: usize, new: u32, old: Handle) -> i32 => |real: unsafe extern "system" fn(Handle, usize, u32, Handle) -> i32| {
-        measured("VirtualProtect", size, || unsafe { real(at, size, new, old) })
+    22 VirtualProtect(at: Handle, size: usize, new: u32, old: Handle) -> i32 => |capture, real: unsafe extern "system" fn(Handle, usize, u32, Handle) -> i32| {
+        measured(capture, "VirtualProtect", size, || unsafe { real(at, size, new, old) })
     };
-    23 ReadProcessMemory(process: Handle, at: Handle, to: Handle, size: usize, done: Handle) -> i32 => |real: unsafe extern "system" fn(Handle, Handle, Handle, usize, Handle) -> i32| {
-        measured("ReadProcessMemory", size, || unsafe { real(process, at, to, size, done) })
+    23 ReadProcessMemory(process: Handle, at: Handle, to: Handle, size: usize, done: Handle) -> i32 => |capture, real: unsafe extern "system" fn(Handle, Handle, Handle, usize, Handle) -> i32| {
+        measured(capture, "ReadProcessMemory", size, || unsafe { real(process, at, to, size, done) })
     };
-    24 VirtualQuery(at: Handle, info: Handle, size: usize) -> usize => |real: unsafe extern "system" fn(Handle, Handle, usize) -> usize| {
-        measured("VirtualQuery", 0, || unsafe { real(at, info, size) })
+    24 VirtualQuery(at: Handle, info: Handle, size: usize) -> usize => |capture, real: unsafe extern "system" fn(Handle, Handle, usize) -> usize| {
+        measured(capture, "VirtualQuery", 0, || unsafe { real(at, info, size) })
     };
-    25 VirtualAlloc(at: Handle, size: usize, kind: u32, protect: u32) -> Handle => |real: unsafe extern "system" fn(Handle, usize, u32, u32) -> Handle| {
-        measured("VirtualAlloc", size, || unsafe { real(at, size, kind, protect) })
+    25 VirtualAlloc(at: Handle, size: usize, kind: u32, protect: u32) -> Handle => |capture, real: unsafe extern "system" fn(Handle, usize, u32, u32) -> Handle| {
+        measured(capture, "VirtualAlloc", size, || unsafe { real(at, size, kind, protect) })
     };
-    26 VirtualFree(at: Handle, size: usize, kind: u32) -> i32 => |real: unsafe extern "system" fn(Handle, usize, u32) -> i32| {
-        measured("VirtualFree", size, || unsafe { real(at, size, kind) })
+    26 VirtualFree(at: Handle, size: usize, kind: u32) -> i32 => |capture, real: unsafe extern "system" fn(Handle, usize, u32) -> i32| {
+        measured(capture, "VirtualFree", size, || unsafe { real(at, size, kind) })
     };
-    27 _Mtx_lock(lock: Handle) -> i32 => |real: unsafe extern "system" fn(Handle) -> i32| {
-        wait("_Mtx_lock", lock as u64, || unsafe { real(lock) })
+    27 _Mtx_lock(lock: Handle) -> i32 => |capture, real: unsafe extern "system" fn(Handle) -> i32| {
+        wait(capture, "_Mtx_lock", lock as u64, || unsafe { real(lock) })
     };
-    28 _Mtx_unlock(lock: Handle) -> i32 => |real: unsafe extern "system" fn(Handle) -> i32| {
-        released("_Mtx_unlock", lock);
+    28 _Mtx_unlock(lock: Handle) -> i32 => |capture, real: unsafe extern "system" fn(Handle) -> i32| {
+        wake(capture, true, "_Mtx_unlock", lock);
         unsafe { real(lock) }
     };
-    29 TryEnterCriticalSection(lock: Handle) -> u8 => |real: unsafe extern "system" fn(Handle) -> u8| unsafe { real(lock) };
-    30 TryAcquireSRWLockExclusive(lock: Handle) -> u8 => |real: unsafe extern "system" fn(Handle) -> u8| unsafe { real(lock) };
-    31 TryAcquireSRWLockShared(lock: Handle) -> u8 => |real: unsafe extern "system" fn(Handle) -> u8| unsafe { real(lock) };
+    29 TryEnterCriticalSection(lock: Handle) -> i32 => |_, real: unsafe extern "system" fn(Handle) -> i32| unsafe { real(lock) };
+    30 TryAcquireSRWLockExclusive(lock: Handle) -> u8 => |_, real: unsafe extern "system" fn(Handle) -> u8| unsafe { real(lock) };
+    31 TryAcquireSRWLockShared(lock: Handle) -> u8 => |_, real: unsafe extern "system" fn(Handle) -> u8| unsafe { real(lock) };
 }
 
 /// The wrappers from here on are there for their real functions only.
