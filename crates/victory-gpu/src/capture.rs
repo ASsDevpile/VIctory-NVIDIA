@@ -28,7 +28,8 @@ pub(crate) fn listed(n: u64) -> bool {
                 .collect()
         })
         .contains(&n)
-        || n == KEY_FRAME.load(std::sync::atomic::Ordering::Relaxed);
+        // F9 can also request a DLSS dispatch trace without a capture folder.
+        || (n == KEY_FRAME.load(std::sync::atomic::Ordering::Relaxed) && folder().is_some());
     // `VICTORY_CAPTURE_WORLD`: also the 2nd and the 6th frame after the first
     // one that ran 500 draws or more (a title's first 3D frames: their
     // numbers depend on how long the menus were shown), and the 30th and
