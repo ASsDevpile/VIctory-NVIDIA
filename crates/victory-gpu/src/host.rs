@@ -2915,6 +2915,10 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
 /// `ranges` with `more`, in order, joined where they overlap or touch.
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
+    coalesce_ranges(ranges);
+}
+
+fn coalesce_ranges(ranges: &mut Vec<(usize, usize)>) {
     ranges.sort_unstable();
     let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
     for &(from, to) in ranges.iter() {
@@ -5205,15 +5209,15 @@ impl Host {
             // What is still in the air, from the flights that are.
             written.clear();
             *lists = 0;
-            let mut ranges = Vec::new();
             for item in items.iter() {
                 if let Late::Run(flight) = item {
                     *lists += flight.order.len().max(1);
-                    ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
-                    ranges.extend(flight.texture_back_ranges.iter().copied());
+                    written.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
+                    written.extend(flight.texture_back_ranges.iter().copied());
                 }
             }
-            join_ranges(written, ranges);
+            written.retain(|r| r.0 < r.1);
+            coalesce_ranges(written);
             *settling = false;
             // The landed lists are reset, and what queues hold looked at,
             // by the helper thread (they take locks a waiter may hold).
