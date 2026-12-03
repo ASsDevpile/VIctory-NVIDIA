@@ -712,18 +712,29 @@ impl Layout {
         // the same contiguous runs repeat on every row, including mip tails.
         let mut runs = Vec::new();
         if !linear {
-            let mut first_linear = 0;
-            let mut first_tiled = self.column(m, 0) as usize;
-            for x in 1..m.width {
-                let offset = self.column(m, x) as usize;
-                let at = x as usize * n;
-                if offset != first_tiled + (at - first_linear) {
-                    runs.push((first_tiled, first_linear, at - first_linear));
-                    first_tiled = offset;
-                    first_linear = at;
+            if m.width == 1 {
+                runs.push((self.column(m, 0) as usize, 0, bytes));
+            } else {
+                // The low X bits run consecutively until the swizzle
+                // places a Y or Z bit between them.
+                let columns = &self.pattern[0];
+                let mut contiguous = 1;
+                while contiguous < columns.len() && columns[contiguous] as usize == contiguous * n {
+                    contiguous *= 2;
+                }
+                let contiguous = contiguous as u32;
+                let tail_x = m.tail.map_or(0, |t| t.x);
+                let phase = tail_x & (contiguous - 1);
+                runs.reserve_exact((m.width + phase).div_ceil(contiguous) as usize);
+                let mut x = 0;
+                let mut end_x = (contiguous - phase).min(m.width);
+                while x < m.width {
+                    let tiled = self.column(m, x) as usize;
+                    runs.push((tiled, x as usize * n, (end_x - x) as usize * n));
+                    x = end_x;
+                    end_x = (x + contiguous).min(m.width);
                 }
             }
-            runs.push((first_tiled, first_linear, bytes - first_linear));
         }
         // A mip can end partway through the last run. Check the other runs
         // once so each row can copy them as fixed-size chunks.
