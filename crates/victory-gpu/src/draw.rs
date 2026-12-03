@@ -97,17 +97,15 @@ impl TableGroup {
     }
 
     fn needs_snapshot(&self, heap: &crate::descriptor::Heap, host_count: u32, table: u64) -> bool {
-        let index_at = |dword: u32| {
-            table
-                .checked_add(u64::from(dword) * 4)
-                .and_then(|end| heap.index(end))
+        let Some(handles) = heap.unmirrored_handles(host_count) else {
+            return false;
         };
-        match index_at(self.max_dword) {
-            Some(i) => i >= host_count,
-            None => self
-                .entries
-                .iter()
-                .any(|u| index_at(u.table_offset_dwords).is_some_and(|i| i >= host_count)),
+        let handle = |dword: u32| table.checked_add(u64::from(dword) * 4);
+        match handle(self.max_dword) {
+            Some(max) if max <= *handles.end() => max >= *handles.start(),
+            _ => self.entries.iter().any(|u| {
+                handle(u.table_offset_dwords).is_some_and(|end| handles.contains(&end))
+            }),
         }
     }
 }
@@ -1639,7 +1637,7 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
-            let made = self.tables(list, &t.tables, &t.used, &t.host.half_views, compute);
+            let made = self.tables(list, &t.tables, &t.host.half_views, compute);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -3447,7 +3445,6 @@ impl State {
         &mut self,
         list: &HostList,
         plan: &TablePlan,
-        used: &[UsedResource],
         half: &[(u8, u32)],
         compute: bool,
     ) -> Few<(u8, u32), 16> {
@@ -3495,27 +3492,6 @@ impl State {
                     format,
                     "a shader moves a buffer's 16-bit channels as integers through a view whose values the console converts: they are read and written unconverted"
                 );
-            }
-        }
-        // Tables reaching past a host heap smaller than the title's (the
-        // host's limit, 1,000,000 views on NVIDIA) are made afresh too: the
-        // title's slots there have no host slot of their own.
-        for u in used.iter().filter(|u| u.root == RootType::Table) {
-            if selected_slot(&fresh, u.slot) {
-                continue;
-            }
-            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
-                continue;
-            };
-            let end = table + u64::from(u.table_offset_dwords) * 4;
-            let Some(heap) = self.heap_of(table) else {
-                continue;
-            };
-            let (Some(host), Some(index)) = (heap.host(), heap.index(end)) else {
-                continue;
-            };
-            if index >= host.count() {
-                fresh[usize::from(u.slot / 64)] |= 1u64 << (u.slot % 64);
             }
         }
         for &(g, e) in &plan.direct {
