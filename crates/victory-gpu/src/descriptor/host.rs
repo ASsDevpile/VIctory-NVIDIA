@@ -2882,8 +2882,10 @@ impl HostHeap {
                 if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
                     return None;
                 }
-                let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                // The cache is shared across destination heaps in this recording.
+                let raw_twin = (victory_shader::emit::raw_views() != 0).then(|| views.slot(at + 1));
+                let twin = raw_twin.is_some() && twinned(&view);
+                let kept = make_twinned(&view, views.slot(at), raw_twin)?;
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
                     texture: is_texture_view(&view),
